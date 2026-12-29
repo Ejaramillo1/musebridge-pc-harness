@@ -172,6 +172,8 @@ class ToolRouter:
         self.workspaces = {}
         self.failure_streaks = OrderedDict()
         self.progress_streaks = OrderedDict()
+        self.parallel_enabled=False
+        self.write_owners={}
         self.connection_specs = None
         from .pack_tools import PackTools
         self.packs = PackTools(self)
@@ -183,16 +185,30 @@ class ToolRouter:
         self.edit_checks = EditChecks(self)
         from .finish_line import FinishLine
         self.finish_line = FinishLine(self)
+        from .companion_tools import CompanionTools
+        self.companion_tools = CompanionTools()
+        self.on_companion_command = None
         with catalog.lock, catalog.db:
             catalog.db.execute('CREATE TABLE IF NOT EXISTS job_links(job_id TEXT PRIMARY KEY,conversation_id TEXT)')
+            catalog.db.execute('CREATE TABLE IF NOT EXISTS run_job_links_v1(job_id TEXT PRIMARY KEY,run_id TEXT NOT NULL)')
+            catalog.db.execute('CREATE INDEX IF NOT EXISTS jobs_by_run ON run_job_links_v1(run_id)')
         from .shadow_git import ShadowGit
         self.shadow = ShadowGit(self,directory)
         self.execution.on_run_started=self.shadow.begin
         self.execution.on_run_finished=self.shadow.finish
+        self.hooks.claim_writer=self.claim_hook_write
+
+    def link_job(self, cid, job_id, run_id=None):
+        """Keep retried job IDs attached to their first recorded run."""
+        with self.catalog.lock, self.catalog.db:
+            self.catalog.db.execute('INSERT OR IGNORE INTO job_links VALUES(?,?)', (job_id, cid))
+            if run_id:
+                self.catalog.db.execute('INSERT OR IGNORE INTO run_job_links_v1 VALUES(?,?)', (job_id, run_id))
 
     def specs(self):
         from .tool_surface import V2_SPECS
-        schemas=copy.deepcopy({**SPECS,**self.browser.specs(),**self.desktop.specs(),**V2_SPECS})
+        from .companion_tools import COMPANION_SPECS
+        schemas=copy.deepcopy({**SPECS,**self.browser.specs(),**self.desktop.specs(),**V2_SPECS,**COMPANION_SPECS})
         for name,schema in schemas.items():
             if name=='bridge.health':continue
             schema['optional'].setdefault('scope_revision',parameter('Current revision from bridge.capabilities; stale values are refused.','integer'))
@@ -226,17 +242,37 @@ class ToolRouter:
             candidates = self.catalog.rows("""SELECT DISTINCT c.id,c.title FROM runs r
                 JOIN conversations c ON c.id=r.conversation_id
                 WHERE r.state IN ('sending','acknowledged') ORDER BY c.created""")
-            if len(candidates) != 1:
+            if len(candidates) == 1:
+                cid = candidates[0]['id']
+            elif len(candidates) == 0 and remote:
+                from .remote_mode import get_remote_mode
+                remote_config = get_remote_mode(self.catalog)
+                if remote_config['enabled']:
+                    cid = remote_config['conversation_id']
+            if cid is None:
                 active = ', '.join(row['title'][:120] + ' (' + row['id'] + ')' for row in candidates[:20]) or 'none'
                 raise BindingError('ambiguous_conversation', 'A unique active conversation could not be inferred.',
                     'Pass conversation_id. Active: ' + active + '.')
-            cid = candidates[0]['id']
         if not isinstance(cid, str) or not cid:
             raise BindingError('bad_arguments', 'Invalid conversation_id.', 'Pass the conversation_id from bridge.context.')
         if expected_conversation_id is not None and cid != expected_conversation_id:
             raise BindingError('conversation_changed', 'Conversation changed; request does not match the active chat.',
                 'Refresh bridge.context in the selected chat before calling this tool.')
         conversation = self.catalog.conversation(cid)
+        if remote and self.parallel_enabled:
+            active=self.catalog.rows("SELECT id,conversation_id FROM runs WHERE state IN ('sending','acknowledged')")
+            if name!='bridge.context' and len({row['conversation_id'] for row in active})>1:
+                run_id=params.get('run_id')
+                if not isinstance(run_id,str) or not run_id:
+                    raise BindingError('ambiguous_conversation','Several requests are active; this call has no run binding.',
+                        'Pass both conversation_id and run_id from the Work binding line in this request.')
+                try:bound=self.execution.run(cid,run_id)
+                except ValueError:
+                    raise BindingError('conversation_changed','The conversation/run pair does not match.',
+                        'Use both IDs from the Work binding line in this request.') from None
+                if bound['state'] not in ('sending','acknowledged'):
+                    raise BindingError('stale_scope','This request binding is no longer active.',
+                        'Use the conversation_id/run_id pair in the current request.')
         if requires_project(name) and not conversation['project_id']:
             raise BindingError('no_project','This conversation has no PC workspace.',
                 'Choose a workspace using the folder control in MuseBridge. Keep this chat; attach an existing workspace or choose a folder, then send a new request.')
@@ -253,10 +289,15 @@ class ToolRouter:
         # Validate policy before the active-run gate so Stop/Read only retain
         # their specific guidance even when Stop retired the previous run.
         policy_name = self._policy_name(name,cid,params)
-        self.execution.check(cid, policy_name, params.get('scope_revision'))
-        if remote and effect_of(policy_name) not in ('read', 'cleanup') and not supplied and not self.execution.active_run(cid):
-            raise BindingError('no_active_run', 'No active local request owns this remote mutation.',
-                'Start a new request in MuseBridge. Do not resume a stopped or finished request by retrying its tools.')
+        from .remote_mode import remote_chat_allowed
+        use_remote_override = bool(remote and not self.paused and remote_chat_allowed(self.catalog, cid))
+        self.execution.check(cid, policy_name, params.get('scope_revision'), remote_override=use_remote_override)
+        if remote and effect_of(policy_name) not in ('read', 'cleanup', 'companion') and not supplied and not self.execution.active_run(cid):
+            if use_remote_override:
+                self.execution.ensure_remote_run(cid)
+            else:
+                raise BindingError('no_active_run', 'No active local request owns this remote mutation.',
+                    'Start a new request in MuseBridge. Do not resume a stopped or finished request by retrying its tools.')
         return cid, params
 
     def _respond(self, name, params, result, record=None, cid=None, response_adapter=None):
@@ -344,6 +385,14 @@ class ToolRouter:
                 self.activity('Desktop control enabled. Reconnect to register its tool pack.')
         return result
 
+    def set_remote_mode(self,*,enabled=None,profile=None,conversation_id=None):
+        """Update Remote Mode configuration and warn if desktop tools require reconnect."""
+        from .remote_mode import set_remote_mode as persist_remote_mode
+        result = persist_remote_mode(self.catalog, enabled=enabled, profile=profile, conversation_id=conversation_id)
+        if result['enabled'] and result['profile'] == 'desktop' and self.connection_specs is not None and 'desktop.act' not in self.connection_specs:
+            self.activity('Remote Desktop mode enabled. Reconnect to register desktop tools.')
+        return result
+
     def call(self,name,params,timeout_ms=None,*,expected_conversation_id=None,remote=False,admission_generation=None,response_adapter=None):
         record=None;dispatched=False;started=False;cid=None;effect='read'
         if not isinstance(name,str):
@@ -364,12 +413,16 @@ class ToolRouter:
             # run.calls addresses a historical run, rather than executing inside it.
             run_id=None if name in ('run.calls','change.list') else params.get('run_id')
             policy_name = self._policy_name(name,cid,params)
-            with self.execution.admission(cid,policy_name,params.get('scope_revision')) as (effect,guard):
+            from .remote_mode import remote_chat_allowed
+            use_remote_override = bool(remote and not self.paused and remote_chat_allowed(self.catalog, cid))
+            with self.execution.admission(cid,policy_name,params.get('scope_revision'),remote_override=use_remote_override) as (effect,guard):
                 if admission_generation is not None and admission_generation!=self.execution.generation:raise ValueError('Queued local action revoked by Stop Work')
                 record=self.execution.start_call(cid,name,effect,run_id)
                 call_id,run_id,own=record
+                fresh_lease=self.claim_project_write(cid,run_id) if effect=='project_write' else False
                 if own and effect=='project_write' and name not in ('change.restore',):
                     self.shadow.begin(cid,run_id)
+                if fresh_lease and not (own and name=='change.restore'):self.shadow.rebase(cid,run_id)
                 # Status, discovery and cancellation remain available even if a
                 # configured hook is broken. Hook jobs never recurse via Router.
                 hooked=not name.startswith(('bridge.','run.','hook.','job.status','job.wait','job.cancel')) and effect!='cleanup'
@@ -468,13 +521,12 @@ class ToolRouter:
                 cid = params.get('conversation_id','main')
                 conversation = self.catalog.conversation(cid)
                 from .capabilities import manifest
-                from .shells import default_shell
                 capabilities = manifest(self,cid)
-                return {'ok':True,'payload':{'runtime':'Linux native' if platform.system() != 'Windows' else 'Windows native','platform':platform.platform(),
+                return {'ok':True,'payload':{'runtime':'Windows native','platform':platform.platform(),
                     'tools':list(self.connection_specs or self.registration_specs()),
                     'enabled_tools':[tool for tool,item in capabilities['tools'].items() if item['enabled']],
                     'project_bound':bool(conversation['project_id']),'profile':capabilities['scope']['profile'],
-                    'paused':self.paused,'shell':default_shell(),'sandbox':False,'contract_version':2,'skills_owner':'Muse VM',
+                    'paused':self.paused,'shell':'powershell','sandbox':False,'contract_version':2,'skills_owner':'Muse VM',
                     'note':'Health describes connection and admission. It does not verify that a command executed.'}}
             cid = params['conversation_id']
             context = self.catalog.context(cid)
@@ -501,7 +553,7 @@ class ToolRouter:
             elif name == 'shell.run':
                 from .shells import resolve_shell, describe_shells
                 try:
-                    resolve_shell(params.get('shell'))
+                    resolve_shell(params.get('shell', 'powershell'))
                 except RuntimeError:
                     available = [key for key, value in describe_shells().items() if value['available']]
                     return {'ok':False,'error':{'code':'shell_unavailable',
@@ -584,6 +636,8 @@ class ToolRouter:
                 result = self.catalog.plan(cid,params.get('plan'),params.get('goal'),params.get('state'))
             elif name.startswith('browser.'):
                 result = self.browser.call(name,params,guard=browser_guard)
+            elif name.startswith('companion.'):
+                result = self.companion_tools.call(name, params, self.catalog, getattr(self, 'on_companion_command', None))
             elif name.startswith('desktop.'):
                 result = self.desktop.call(name,{**params,'window_handle':params.get('window',params.get('window_handle'))},guard=execution_guard)
             else:
@@ -611,8 +665,7 @@ class ToolRouter:
                     if task_id:prepared=self.tasks.prepare_job(cid,task_id,workspace.root,params.get('verification_paths',[]))
                     result = self.jobs.start(cid+':'+params['request_id'],params['command'],str(cwd),
                                              timeout_s=timeout)
-                    with self.catalog.lock,self.catalog.db:
-                        self.catalog.db.execute('INSERT OR IGNORE INTO job_links VALUES(?,?)',(result['job_id'],cid))
+                    self.link_job(cid,result['job_id'],execution_run)
                     if prepared:self.tasks.link_job_verification(cid,task_id,result['job_id'],prepared)
                 elif name.startswith('job.'):
                     job_id = params['job_id']
@@ -642,6 +695,39 @@ class ToolRouter:
         self.jobs.set_paused(True)
         self.jobs.stop_all()
         self.mcp.stop_all()
+
+    def claim_project_write(self,cid,run_id):
+        """Keep overlapping canonical workspace roots owned by one live writer chat."""
+        import os
+        from pathlib import Path
+        project=self.catalog.context(cid).get('project')
+        if not project:return
+        root=os.path.normcase(str(Path(project['root']).resolve(strict=True))).rstrip('\\/')
+        with self.execution.lock:
+            fresh=self.write_owners.get(root)!=(cid,run_id)
+            for key,(owner,owner_run) in list(self.write_owners.items()):
+                if owner==cid:continue
+                if not (root==key or root.startswith(key+os.sep) or key.startswith(root+os.sep)):continue
+                row=self.execution.run(owner,owner_run)
+                calls=self.catalog.rows("SELECT id FROM tool_calls WHERE conversation_id=? AND effect='project_write' "
+                    "AND state IN ('accepted','running') LIMIT 1",(owner,))
+                if row['state'] in ('sending','acknowledged','local') or calls or self.shell._list(owner)['jobs']:
+                    raise BindingError('project_busy','Another conversation owns writes in this workspace.',
+                        'Wait for that request to finish, or use git.worktree.create for a separate checkout.')
+                self.write_owners.pop(key,None)
+            self.write_owners[root]=(cid,run_id)
+            return fresh
+
+    def claim_hook_write(self,cid,run_id,source_id):
+        """Configured hook commands share the same root lease as ordinary project tools."""
+        run_id=run_id or self.execution.active_run(cid)
+        if not run_id:
+            try:self.execution.run(cid,source_id);run_id=source_id
+            except ValueError:
+                rows=self.catalog.rows("SELECT run_id FROM tool_calls WHERE conversation_id=? "
+                    "ORDER BY created DESC LIMIT 1",(cid,))
+                run_id=rows[0]['run_id'] if rows else None
+        if run_id and self.claim_project_write(cid,run_id):self.shadow.rebase(cid,run_id)
 
     def run_ended_hooks(self,cid,run_id):
         try:self.hooks.run_event(cid,'run_ended',run_id)
