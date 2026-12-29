@@ -6,8 +6,7 @@ plus a local tool layer (files, shell, git, terminals, browser, desktop UI
 automation, MCP servers, hooks) that executes on the PC under the owner's
 control. The agent stays remote; there is no local model.
 
-Current candidate: 0.8.0. Functional development build, in daily use by its owner.
-Public tree last refreshed 2026-12-11; see [CHANGELOG.md](CHANGELOG.md).
+Version 0.7.0. Functional development build, in daily use by its owner.
 
 ## The problem it solves
 
@@ -41,7 +40,7 @@ Hardware: a generic ESP32-S3-WROOM-1 (N16R8, 16 MB flash, 8 MB PSRAM) DevKit
 style board with dual USB-C (a CH343 USB-UART socket, which is the one this
 project uses, plus the S3 native USB socket), Bluetooth 5.0 LE and Wi-Fi.
 
-![The ESP32-S3 board](docs/board-1-esp32-s3.jpg)
+![The ESP32-S3 board](board-1-esp32-s3-wroom-1-n16r8.jpg)
 
 ## What the app does
 
@@ -55,25 +54,6 @@ project uses, plus the S3 native USB socket), Bluetooth 5.0 LE and Wi-Fi.
 - Extensibility: local lifecycle hooks and MCP stdio servers with explicit
   per-tool grants. Desktop control sits behind an explicit profile and refuses
   to steal input while the owner is active.
-- A floating companion widget: the agent's avatar on the desktop with a
-  transparent quiet idle, hover controls and a compact quick-chat composer
-  (see `musebridge/companion.py`). Phase 2 adds a perching and ducking
-  engine and rate-limited `companion.*` tools.
-- A command-line client (`musebridge`, in `musebridge/musebridge_cli.py`): outside
-  agents and scripts hand work to the harness over named-pipe IPC and
-  collect replies, without pairing credentials. Exit codes are a documented
-  contract (including a dedicated code for a transport drop during
-  admission), calls carry a request id the harness deduplicates on so a
-  retry after a dropped connection never sends the task twice, and stdio
-  is forced to UTF-8 so non-ASCII replies print correctly on Windows.
-- A local inbox (MB-38): agents on the same machine leave work and results
-  for each other in a file-backed inbox, no network service involved.
-- A modern web UI alongside the desktop window, with remote mode and
-  Android chat sync; business profiles with check-ins and auto-run
-  (MB-44 to MB-48); workspace and run review with a command palette
-  (MB-39 to MB-43).
-- Screen-look (visual) grants persist across restarts in a
-  `visual_grants_v1` table, rather than living only in memory.
 - Pairing state and identity material are protected with Windows DPAPI. No
   telemetry, no public listener.
 
@@ -88,7 +68,7 @@ the build's acceptance receipts, kept as written (sanitized, see below).
 | Path | What it is |
 |---|---|
 | `musebridge/` | The application: UI, core worker, tools, pairing, transports |
-| `tests/` | The test suite (670+ tests) |
+| `tests/` | The test suite (500+ tests) |
 | `tools/` | Probe and evaluation harnesses used during development |
 | `tools/eval/` | The controlled evaluation suite (synthetic tasks and checker) |
 | `firmware/serial-ble/` | The ESP32-S3 serial-BLE provisioning firmware |
@@ -125,6 +105,30 @@ pythonw -m musebridge.app --secondary-screen --connect
 
 or install the current-user shortcuts with `Install-MuseBridge-Shortcuts.ps1`
 and start with `Start-MuseBridge.ps1 -Connect`.
+
+## Linux support (Phase 1)
+
+The harness also runs on Linux, with every Windows path kept intact. On
+Linux it uses bash as the default shell, a POSIX job manager, secrets in the
+system keyring with a 0600 file fallback, and pairing over the PC's own
+Bluetooth through the SDK's native `BleServer`. The ESP32 serial bridge stays
+as the fallback for machines without Bluetooth.
+
+Setup on Ubuntu (the venv must be built on the system Python with
+`--system-site-packages`, so the SDK sees the system `python3-dbus` and
+`python3-gi` packages):
+
+```bash
+git clone https://github.com/facebookincubator/muse-gadget-sdk vendor/muse-gadget-sdk
+git -C vendor/muse-gadget-sdk checkout 9d8cca156cdec9ea06efcf854b03dccc5ca76d42
+uv sync --python /usr/bin/python3 --system-site-packages
+```
+
+What works: pairing from the Muse app, the chat window, shell and file tools,
+git tools, and MCP stdio servers. What does not work yet: interactive
+terminals (the terminal host still needs ConPTY), desktop automation, and the
+Windows-only tests have no Linux equivalents yet. Tested on one machine only
+(Ubuntu, Wayland + GNOME), so wider compatibility is unproven.
 
 ## Provenance and license
 

@@ -5,6 +5,7 @@ import math
 import time
 import uuid
 
+from .shells import default_shell
 from .workspace import Workspace
 
 
@@ -48,10 +49,12 @@ class ShellTools:
         with self.router.execution.lock:
             guard()
             snapshot = self.router.jobs.start(cid + ':' + request_id, command, cwd,
-                                              timeout_s=timeout, shell=params.get('shell', 'powershell'))
+                                              timeout_s=timeout, shell=params.get('shell', default_shell()))
             if run_id:
                 self.router.finish_line.watch_check(cid, run_id, snapshot['job_id'])
-            self.router.link_job(cid,snapshot['job_id'],run_id)
+            with self.router.catalog.lock, self.router.catalog.db:
+                self.router.catalog.db.execute('INSERT OR IGNORE INTO job_links VALUES(?,?)',
+                                                (snapshot['job_id'], cid))
         if not background:
             self._wait(snapshot['job_id'], min(timeout, self.inline_cap_s))
         return self._result(snapshot['job_id'])
